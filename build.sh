@@ -532,16 +532,6 @@ sync_bsp() {
         fi
     "
 
-    # Apply ModemManager compatibility fix if the file is present.
-    docker_exec sh -c "
-        mm_proto=$CONTAINER_OPENWRT_DIR/feeds/packages/net/modemmanager/files/lib/netifd/proto/modemmanager.sh
-        if [ -f \"\$mm_proto\" ]; then
-            sed -i \
-                's/proto_notify_error \"\${interface}\" MM_INIT_EPS_BEARER_SET_FAILED/return 0/' \
-                \"\$mm_proto\" 2>/dev/null || true
-        fi
-    "
-
     # Assert the sync actually landed. A partial or failed copy would otherwise
     # build a kernel from the wrong patch set without any error.
     assert_bsp_synced

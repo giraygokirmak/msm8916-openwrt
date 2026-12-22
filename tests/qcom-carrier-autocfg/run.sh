@@ -326,6 +326,265 @@ t_lookup_mode_with_pipe() {
         || bad "a '3g|4g' mode survives the lookup" "$last"
 }
 
+# --- profile / attach / cache fixtures ---------------------------------------
+
+# QMI-profile tests need a fake /dev/wwan*qmi* path.  The script discovers the
+# device with `ls /dev/wwan*qmi*`; override `ls` and stub qmicli/mmcli backed
+# by plain files in $QMI_STATE.
+setup_qmi() {
+    setup
+    export QMI_STATE="$TMP/qmi"
+    mkdir -p "$QMI_STATE"
+    printf 'etisalat.ae|ipv4|none|vodafone|vodafone\n' > "$QMI_STATE/profile"
+    printf '1\n' > "$QMI_STATE/default"
+    printf '3\n' > "$QMI_STATE/attach"
+    export MODEM_KV_FILE="$TMP/modemkv"
+    cat > "$MODEM_KV_FILE" <<'EOF'
+modem.generic.state : registered
+modem.generic.bearers.length : 0
+modem.3gpp.operator-code : 28602
+modem.3gpp.eps.initial-bearer.settings.apn : etisalat.ae
+modem.generic.current-modes : 4g|3g
+EOF
+    cat > "$TMP/bin/ls" <<'EOF'
+#!/bin/sh
+case "$*" in
+    *wwan*qmi*) printf '/dev/wwan0qmi0\n' ;;
+    *) command /bin/ls "$@" 2>/dev/null ;;
+esac
+EOF
+    cat > "$TMP/bin/qmicli" <<'EOF'
+#!/bin/sh
+printf 'qmicli %s\n' "$*" >> "$LOG"
+profile=$(cat "$QMI_STATE/profile" 2>/dev/null || echo '|||')
+def=$(cat "$QMI_STATE/default" 2>/dev/null || echo 1)
+attach=$(cat "$QMI_STATE/attach" 2>/dev/null || echo 3)
+pending=$(cat "$QMI_STATE/pending" 2>/dev/null || true)
+case "$*" in
+    *--wds-get-profile-list=3gpp*)
+        IFS='|' read -r apn pdp auth user pass <<EOF2
+$profile
+EOF2
+        printf 'Profile list retrieved:\n'
+        printf '\t[%s] 3gpp - profile1\n' "$def"
+        printf "\t\tAPN: '%s'\n" "$apn"
+        printf "\t\tPDP type: '%s'\n" "$pdp"
+        printf "\t\tUsername: '%s'\n" "$user"
+        printf "\t\tPassword: '%s'\n" "$pass"
+        printf "\t\tAuth: '%s'\n" "$auth"
+        ;;
+    *--wds-get-default-profile-number=3gpp*)
+        printf 'Default profile number retrieved:\n'
+        printf "\tDefault profile number: '%s'\n" "$def"
+        ;;
+    *--wds-get-lte-attach-pdn-list*)
+        printf 'Attach PDN list retrieved:\n'
+        printf "\tCurrent list: '%s'\n" "$attach"
+        if [ -n "$pending" ]; then
+            printf "\tPending list: '%s'\n" "$pending"
+        else
+            printf '\tPending list: n/a\n'
+        fi
+        ;;
+    *--wds-get-lte-attach-parameters*)
+        printf 'LTE attach parameters retrieved:\n'
+        printf "\tAPN: '%s'\n" "${STALE_ATTACH_APN:-etisalat.ae}"
+        printf '\tIP support type: ipv4\n'
+        ;;
+    *--wds-modify-profile=*)
+        arg=""
+        for a in "$@"; do
+            case "$a" in --wds-modify-profile=*) arg="${a#--wds-modify-profile=}" ;; esac
+        done
+        apn=$(printf '%s' "$arg" | sed -n 's/.*apn=\([^,]*\).*/\1/p')
+        pdp=$(printf '%s' "$arg" | sed -n 's/.*pdp-type=\([^,]*\).*/\1/p')
+        auth=$(printf '%s' "$arg" | sed -n 's/.*auth=\([^,]*\).*/\1/p')
+        user=$(printf '%s' "$arg" | sed -n 's/.*username=\([^,]*\).*/\1/p')
+        pass=$(printf '%s' "$arg" | sed -n 's/.*password=\([^,]*\).*/\1/p')
+        case "$pdp" in IP) pdp=ipv4 ;; IPV6) pdp=ipv6 ;; IPV4V6) pdp=ipv4-or-ipv6 ;; esac
+        printf '%s|%s|%s|%s|%s\n' "$apn" "$pdp" "$(printf '%s' "$auth" | tr 'A-Z' 'a-z')" "$user" "$pass" > "$QMI_STATE/profile"
+        echo "Profile successfully modified."
+        ;;
+    *--wds-set-default-profile-number=*)
+        val=""
+        for a in "$@"; do
+            case "$a" in --wds-set-default-profile-number=*) val="${a#--wds-set-default-profile-number=}" ;; esac
+        done
+        printf '%s\n' "${val#3gpp,}" > "$QMI_STATE/default"
+        echo "Default profile number updated"
+        ;;
+    *--wds-set-lte-attach-pdn-list=*)
+        val=""
+        for a in "$@"; do
+            case "$a" in --wds-set-lte-attach-pdn-list=*) val="${a#--wds-set-lte-attach-pdn-list=}" ;; esac
+        done
+        printf '%s\n' "$val" > "$QMI_STATE/pending"
+        echo "Attach PDN list update successfully requested"
+        ;;
+    *--uim-read-transparent=*)
+        printf 'Successfully read information from the UIM:\nRead result:\n'
+        printf '\t%s\n' "${EF_IMSI_HEX:-08:29:06:60:06:02:51:83:62}"
+        ;;
+esac
+exit 0
+EOF
+    cat > "$TMP/bin/mmcli" <<'EOF'
+#!/bin/sh
+printf 'mmcli %s\n' "$*" >> "$LOG"
+case "$*" in
+    *"--set-power-state-low"*)
+        # The radio cycle applies a pending LTE attach PDN list.
+        [ -f "$QMI_STATE/pending" ] && mv "$QMI_STATE/pending" "$QMI_STATE/attach"
+        ;;
+    "--bearer "*|*"--bearer="*|"-b "*)
+        printf 'bearer.status.connected : %s\nbearer.properties.apn : %s\n' "${IMS_CONNECTED:-no}" "${IMS_APN:-ims}"
+        ;;
+    *"-L"*) echo "/org/freedesktop/ModemManager1/Modem/0" ;;
+    *"--output-keyvalue"*|*" -K"*|*" -K "*)
+        if [ "${IMS_CONNECTED:-no}" = yes ]; then
+            grep -v '^modem.generic.bearers.length' "$MODEM_KV_FILE" 2>/dev/null
+            printf 'modem.generic.bearers.length : 1\n'
+            printf 'modem.generic.bearers.value[1] : /org/freedesktop/ModemManager1/Bearer/1\n'
+        else
+            cat "$MODEM_KV_FILE" 2>/dev/null
+        fi
+        ;;
+esac
+exit 0
+EOF
+    cat > "$TMP/bin/sleep" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+    chmod +x "$TMP/bin/ls" "$TMP/bin/qmicli" "$TMP/bin/mmcli" "$TMP/bin/sleep"
+}
+
+# provision_modem_profile writes the default profile, pins the default number,
+# sets and verifies the LTE attach PDN list, and does not trust stale attach
+# parameters.
+t_profile_provisions_and_verifies_attach_list() {
+    setup_qmi
+    export STALE_ATTACH_APN=etisalat.ae
+    ( load_script; provision_modem_profile internet ipv4v6 ) >/dev/null 2>&1
+    [ "$(cat "$QMI_STATE/profile")" = "internet|ipv4-or-ipv6|none||" ] \
+        && ok "profile is written with UCI APN spelling and empty creds" \
+        || bad "profile is written with UCI APN spelling and empty creds" "$(cat "$QMI_STATE/profile")"
+    [ "$(cat "$QMI_STATE/attach")" = 1 ] \
+        && ok "LTE attach PDN list is set to the default profile" \
+        || bad "LTE attach PDN list is set to the default profile" "$(cat "$QMI_STATE/attach")"
+    has "$LOG" "--wds-set-lte-attach-pdn-list=1" "the attach list command is issued"
+    has "$LOG" "LTE attach profile verified" "verification uses profile/default/attach state"
+}
+
+# APN comparison is case-insensitive; a matching profile is not rewritten.
+t_profile_apn_case_insensitive() {
+    setup_qmi
+    printf 'internet|ipv4-or-ipv6|none||\n' > "$QMI_STATE/profile"
+    printf '1\n' > "$QMI_STATE/attach"
+    ( load_script; provision_modem_profile Internet ipv4v6 ) >/dev/null 2>&1
+    lacks "$LOG" "--wds-modify-profile" \
+        "a case-only APN difference does not rewrite the profile"
+    [ "$(cat "$QMI_STATE/profile")" = "internet|ipv4-or-ipv6|none||" ] \
+        && ok "the existing profile spelling is left intact" \
+        || bad "the existing profile spelling is left intact" "$(cat "$QMI_STATE/profile")"
+}
+
+# No automatic radio cycle while an IMS bearer is connected, but WDS writes
+# still happen.
+t_profile_ims_connected_no_cycle() {
+    setup_qmi
+    export IMS_CONNECTED=yes
+    ( load_script; provision_modem_profile internet ipv4v6 ) >/dev/null 2>&1
+    lacks "$LOG" "--set-power-state-low" "IMS connected: provision does not cycle the radio"
+    has "$LOG" "--wds-modify-profile=3gpp,1,apn=internet" "IMS connected: profile is still written"
+    has "$LOG" "--wds-set-lte-attach-pdn-list=1" "IMS connected: attach list is still written"
+}
+
+# The stale ModemManager initial-bearer APN (e.g. etisalat.ae after QMI 81)
+# must not by itself trigger a radio cache flush; the qmicli profile/attach
+# state is authoritative.
+t_stale_mm_eps_apn_no_false_flush() {
+    setup_qmi
+    printf 'internet|ipv4-or-ipv6|none||\n' > "$QMI_STATE/profile"
+    printf '1\n' > "$QMI_STATE/attach"
+    printf '260066020153826\n' > "$TMP/stored"
+    out=$(
+        load_script
+        STORED_IMSI_FILE="$TMP/stored"
+        printf 'qcom-carrier-autocfg.main.allowed_mode=4g\n' > "$UCI_FILE"
+        check_and_flush_radio_cache /org/freedesktop/ModemManager1/Modem/0 internet ipv4v6 260066020153826 28602 Test 0
+        echo "NEED_FLUSH"
+    )
+    printf '%s\n' "$out" | grep -q "Initial EPS bearer APN mismatch" \
+        && bad "stale MM initial-bearer APN does not cause a false mismatch" "$out" \
+        || ok "stale MM initial-bearer APN does not cause a false mismatch"
+}
+
+# A genuinely wrong WDS profile (empty APN, wrong attach list) still triggers
+# the mismatch path.
+t_wrong_wds_profile_triggers_flush() {
+    setup_qmi
+    printf '|ipv4-or-ipv6|none||\n' > "$QMI_STATE/profile"
+    printf '3\n' > "$QMI_STATE/attach"
+    printf '260066020153826\n' > "$TMP/stored"
+    out=$(
+        load_script
+        STORED_IMSI_FILE="$TMP/stored"
+        printf 'qcom-carrier-autocfg.main.allowed_mode=4g\n' > "$UCI_FILE"
+        check_and_flush_radio_cache /org/freedesktop/ModemManager1/Modem/0 internet ipv4v6 260066020153826 28602 Test 0
+        echo DONE
+    )
+    printf '%s\n' "$out" | grep -q "Initial EPS bearer APN mismatch" \
+        && ok "wrong WDS profile/attach list is detected as a mismatch" \
+        || bad "wrong WDS profile/attach list is detected as a mismatch" "$out"
+}
+
+# UCI spelling is preserved when the profile is provisioned.
+t_profile_keeps_uci_apn_spelling() {
+    setup_qmi
+    printf 'network.modem.apn=Internet\n' >> "$UCI_FILE"
+    printf 'network.modem.iptype=ipv4v6\n' >> "$UCI_FILE"
+    ( load_script; provision_modem_profile internet ipv4v6 ) >/dev/null 2>&1
+    [ "$(cat "$QMI_STATE/profile")" = "Internet|ipv4-or-ipv6|none||" ] \
+        && ok "profile write uses the UCI APN spelling" \
+        || bad "profile write uses the UCI APN spelling" "$(cat "$QMI_STATE/profile")"
+}
+
+# A SIM swap to another carrier's APN must write the new APN even if UCI still
+# holds the previous carrier's spelling-matchable value.
+t_profile_sim_swap_writes_new_apn() {
+    setup_qmi
+    printf 'network.modem.apn=internet\n' >> "$UCI_FILE"
+    printf 'network.modem.iptype=ipv4v6\n' >> "$UCI_FILE"
+    ( load_script; provision_modem_profile othernet ipv4v6 ) >/dev/null 2>&1
+    [ "$(cat "$QMI_STATE/profile")" = "othernet|ipv4-or-ipv6|none||" ] \
+        && ok "SIM swap provisions the new target APN" \
+        || bad "SIM swap provisions the new target APN" "$(cat "$QMI_STATE/profile")"
+}
+
+# A dummy all-9s IMSI must not be treated as a SIM swap / radio cache flush,
+# and the raw EF_IMSI diagnostic warning is emitted.
+t_dummy_imsi_not_swap_and_warned() {
+    setup_qmi
+    printf 'internet|ipv4-or-ipv6|none||\n' > "$QMI_STATE/profile"
+    printf '1\n' > "$QMI_STATE/attach"
+    printf '260066020153826\n' > "$TMP/stored"
+    export EF_IMSI_HEX="08:99:99:99:99:99:99:99:99"
+    out=$(
+        load_script
+        STORED_IMSI_FILE="$TMP/stored"
+        log_sim_identity 999999999999999
+        check_and_flush_radio_cache /org/freedesktop/ModemManager1/Modem/0 internet ipv4v6 999999999999999 28602 Test 0
+        echo DONE
+    )
+    printf '%s\n' "$out" | grep -q "WARNING: dummy IMSI detected" \
+        && ok "dummy IMSI warning is logged with raw EF_IMSI" \
+        || bad "dummy IMSI warning is logged with raw EF_IMSI" "$out"
+    printf '%s\n' "$out" | grep -q "SIM swap detected" \
+        && bad "dummy IMSI does not trigger a SIM-swap radio flush" "$out" \
+        || ok "dummy IMSI does not trigger a SIM-swap radio flush"
+}
+
 # --- carrier MCFG fixtures (issue #206) --------------------------------------
 
 # Stubs for provision_carrier_mbn(): a QMI device, a PDC list, the NV item and
@@ -733,6 +992,14 @@ run_suite() {
     t_himi_board_settled_without_init_epsbearer
     t_other_board_keeps_init_epsbearer
     t_lookup_mode_with_pipe
+    t_profile_provisions_and_verifies_attach_list
+    t_profile_apn_case_insensitive
+    t_profile_ims_connected_no_cycle
+    t_profile_keeps_uci_apn_spelling
+    t_profile_sim_swap_writes_new_apn
+    t_dummy_imsi_not_swap_and_warned
+    t_stale_mm_eps_apn_no_false_flush
+    t_wrong_wds_profile_triggers_flush
     t_mcfg_factory_carrier_left_alone
     t_mcfg_activates_existing_without_upload
     t_mcfg_prefers_factory_config
@@ -789,6 +1056,42 @@ self_check() {
         failed=$((failed + 1))
     else
         echo "  ok   mutant 'any DNS is removed' caught"
+    fi
+
+    cp "$SCRIPT" "$mutant"
+    sed -i 's/--wds-set-lte-attach-pdn-list="\${defnum}"/--wds-get-lte-attach-parameters/' "$mutant"
+    if CARRIER_AUTOCFG="$mutant" bash "$0" >/dev/null 2>&1; then
+        echo "  FAIL mutant 'attach PDN list is not set' was not caught"
+        failed=$((failed + 1))
+    else
+        echo "  ok   mutant 'attach PDN list is not set' caught"
+    fi
+
+    cp "$SCRIPT" "$mutant"
+    sed -i 's/\[ "\$ims_connected" = 0 \] \&\& \[ "\$changed" = 1 \]/true/; s/\[ "\$changed" = 1 \] \&\& \[ "\$ims_connected" = 0 \]/true/' "$mutant"
+    if CARRIER_AUTOCFG="$mutant" bash "$0" >/dev/null 2>&1; then
+        echo "  FAIL mutant 'radio cycles while IMS is connected' was not caught"
+        failed=$((failed + 1))
+    else
+        echo "  ok   mutant 'radio cycles while IMS is connected' caught"
+    fi
+
+    cp "$SCRIPT" "$mutant"
+    sed -i 's/if apn_ci_equal "\$cur_apn" "\$apn" \&\&/if [ "$cur_apn" = "$apn" ] \&\&/' "$mutant"
+    if CARRIER_AUTOCFG="$mutant" bash "$0" >/dev/null 2>&1; then
+        echo "  FAIL mutant 'APN comparison is case-sensitive' was not caught"
+        failed=$((failed + 1))
+    else
+        echo "  ok   mutant 'APN comparison is case-sensitive' caught"
+    fi
+
+    cp "$SCRIPT" "$mutant"
+    sed -i 's/[ "$current_imsi" != 999999999999999 ] &&/true \&\&/' "$mutant"
+    if CARRIER_AUTOCFG="$mutant" bash "$0" >/dev/null 2>&1; then
+        echo "  FAIL mutant 'dummy IMSI triggers a SIM-swap flush' was not caught"
+        failed=$((failed + 1))
+    else
+        echo "  ok   mutant 'dummy IMSI triggers a SIM-swap flush' caught"
     fi
 
     rm -f "$mutant"

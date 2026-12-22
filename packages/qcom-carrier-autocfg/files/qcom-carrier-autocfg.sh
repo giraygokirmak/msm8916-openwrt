@@ -661,7 +661,7 @@ provision_network() {
 	# An empty network.modem.dns is a valid state, not a reason to reconfigure:
 	# with peerdns=1 the bearer supplies the resolvers.  It used to be a trigger,
 	# so deleting the fixed pair below brought it straight back on the next boot.
-	if [ "$cur_apn" != "$apn" ] || [ "$cur_iptype" != "$iptype" ] || [ "$cur_proto" != "modemmanager" ] || [ "$cur_allowed" != "$target_allowed" ] || [ "$cur_preferred" != "$target_preferred" ] || [ "$cur_eps" != "$target_eps" ]; then
+	if ! apn_ci_equal "$cur_apn" "$apn" || [ "$cur_iptype" != "$iptype" ] || [ "$cur_proto" != "modemmanager" ] || [ "$cur_allowed" != "$target_allowed" ] || [ "$cur_preferred" != "$target_preferred" ] || [ "$cur_eps" != "$target_eps" ]; then
 		log "Configuring /etc/config/network: APN='$apn', IP-Type='$iptype', Allowed='$target_allowed', Preferred='${target_preferred:-none}'..."
 		uci set network.modem=interface
 		uci set network.modem.proto='modemmanager'
@@ -790,9 +790,116 @@ qmi_pdp_type() {
 qmi_pdp_norm() {
 	case "$1" in
 		ipv4|IP|IPV4) echo ipv4 ;;
-		ipv6|IPV6) echo ipv6 ;;
+		ipv6|IP|IPV6) echo ipv6 ;;
 		*) echo ipv4v6 ;;
 	esac
+}
+
+apn_ci_equal() {
+	[ "$(printf '%s' "$1" | tr 'A-Z' 'a-z')" = "$(printf '%s' "$2" | tr 'A-Z' 'a-z')" ]
+}
+
+# `--wds-get-profile-list=3gpp` answers blocks such as:
+#   [1] 3gpp - profile1
+#       APN: 'internet'
+#       PDP type: 'ipv4-or-ipv6'
+#       Username: ''
+#       Password: ''
+#       Auth: 'none'
+qmi_profile_field() {
+	local list="$1" num="$2" key="$3"
+	printf '%s\n' "$list" | awk -F"'" -v n="$num" -v key="$key" '
+		$0 ~ ("\\[" n "\\] 3gpp") { f = 1; next }
+		f && /\[[0-9]+\] 3gpp/ { f = 0 }
+		f && $0 ~ ("^[[:space:]]*" key ":") { print $2; exit }'
+}
+
+qmi_default_profile_number() {
+	local qmi="$1" out num
+	out=$(qmi_retry qmicli -p -d "$qmi" --wds-get-default-profile-number=3gpp 2>/dev/null) || out=""
+	num=$(printf '%s\n' "$out" | awk -F"'" '/Default profile number/ {print $2; exit}')
+	case "$num" in ''|*[!0-9]*) num=1 ;; esac
+	printf '%s\n' "$num"
+}
+
+qmi_lte_attach_list() {
+	local qmi="$1" which="${2:-current}" key="Current list" out
+	[ "$which" = pending ] && key="Pending list"
+	out=$(qmi_retry qmicli -p -d "$qmi" --wds-get-lte-attach-pdn-list 2>/dev/null) || out=""
+	printf '%s\n' "$out" | awk -F"'" -v k="$key" '
+		$0 ~ ("^[[:space:]]*" k ":") { print $2; exit }'
+}
+
+qmi_auth_norm() {
+	local auth="$1" lower has_pap=0 has_chap=0 a
+	lower=$(printf '%s' "$auth" | tr 'A-Z' 'a-z')
+	case "$lower" in
+		none|""|--|unknown) echo none; return 0 ;;
+		pap) echo pap; return 0 ;;
+		chap) echo chap; return 0 ;;
+		both|*pap*chap*|*chap*pap*) echo both; return 0 ;;
+	esac
+	for a in $lower; do
+		case "$a" in
+			pap) has_pap=1 ;;
+			chap) has_chap=1 ;;
+		esac
+	done
+	[ "$has_pap" = 1 ] && [ "$has_chap" = 1 ] && { echo both; return 0; }
+	[ "$has_pap" = 1 ] && { echo pap; return 0; }
+	[ "$has_chap" = 1 ] && { echo chap; return 0; }
+	echo none
+}
+
+qmi_has_connected_ims() {
+	local m_path="$1" mkv bcount idx bpath bkv bconnected bapn
+	[ -n "$m_path" ] || return 1
+	mkv=$(mmcli -m "$m_path" --output-keyvalue 2>/dev/null) || return 1
+	bcount=$(printf '%s\n' "$mkv" | awk -F': ' '/modem.generic.bearers.length/ {print $2; exit}' | tr -d ' \r\n')
+	case "$bcount" in ''|*[!0-9]*) return 1 ;; esac
+	idx=1
+	while [ "$idx" -le "$bcount" ]; do
+		bpath=$(printf '%s\n' "$mkv" | awk -F': ' "/modem.generic.bearers.value\\[$idx\\]/ {print \$2; exit}" | tr -d ' \r\n')
+		idx=$((idx + 1))
+		[ -n "$bpath" ] || continue
+		bkv=$(mmcli -b "$bpath" --output-keyvalue 2>/dev/null) || continue
+		bconnected=$(printf '%s\n' "$bkv" | awk -F': ' '/bearer.status.connected/ {print $2; exit}' | tr -d ' \r\n')
+		[ "$bconnected" = yes ] || continue
+		bapn=$(printf '%s\n' "$bkv" | awk -F': ' '/bearer.properties.apn/ {print $2; exit}' | tr -d " '\r\n")
+		case "$bapn" in [iI][mM][sS]|[iI][mM][sS].*) return 0 ;; esac
+	done
+	return 1
+}
+
+# Read EF_IMSI (6F07) and warn when the card answers the all-9s dummy IMSI.
+# This is observability only: a reboot is the only operation measured to
+# recover from an eUICC that exposes 08:99:... (see the 2026-12-22 report).
+log_sim_identity() {
+	local imsi="$1" qmi raw hex dummy=0
+	qmi=$(ls /dev/wwan*qmi* 2>/dev/null | head -n 1)
+	[ -n "$qmi" ] || qmi="/dev/wwan0qmi0"
+	if command -v qmicli >/dev/null 2>&1; then
+		if command -v timeout >/dev/null 2>&1; then
+			raw=$(timeout 8 qmicli -p -d "$qmi" --uim-read-transparent=0x3F00,0x7FFF,0x6F07 2>/dev/null) || raw=""
+		else
+			raw=$(qmicli -p -d "$qmi" --uim-read-transparent=0x3F00,0x7FFF,0x6F07 2>/dev/null) || raw=""
+		fi
+	else
+		raw=""
+	fi
+	hex=$(printf '%s\n' "$raw" | awk '
+		/^[[:space:]]*Read result:/ { f = 1; next }
+		f && /^[[:space:]]*[0-9A-Fa-f][0-9A-Fa-f]/ {
+			gsub(/[^0-9A-Fa-f]/, "");
+			printf "%s", toupper($0)
+		}' 2>/dev/null)
+	case "$imsi" in 999999999999999) dummy=1 ;; esac
+	case "$hex" in 089999999999999999*) dummy=1 ;; esac
+	if [ "$dummy" = 1 ]; then
+		log "WARNING: dummy IMSI detected: imsi='${imsi:-unknown}' EF_IMSI='${hex:-unreadable}'"
+	else
+		log "SIM identity: imsi='${imsi:-unknown}' EF_IMSI='${hex:-unreadable}'"
+	fi
 }
 
 # qmicli and ModemManager both want the modem's QMI port.  A direct open steals
@@ -879,25 +986,54 @@ cycle_modem_radio() {
 		mmcli -m "$m_path" --set-power-state-on >/dev/null 2>&1 && break
 		i=$((i + 1))
 	done
+	mmcli -m "$m_path" --enable >/dev/null 2>&1 || true
 
-	# Wait until the modem answers QMI again.
+	# Wait until the modem answers QMI again.  Do not probe with
+	# --wds-get-lte-attach-parameters: it can stay stale/InformationUnavailable
+	# on this firmware; the profile/attach state is the readiness signal.
 	i=0
 	while [ "$i" -lt 20 ]; do
 		sleep 3
-		qmicli -p -d "$qmi" --wds-get-lte-attach-parameters >/dev/null 2>&1 && return 0
+		qmicli -p -d "$qmi" --wds-get-lte-attach-pdn-list >/dev/null 2>&1 && return 0
 		i=$((i + 1))
 	done
 	log "WARNING: the modem did not answer QMI after the radio cycle."
 	return 1
 }
 
+qmi_auth_token() {
+	local value="$1" norm
+	[ -n "$value" ] || value=$(uci -q get network.modem.auth 2>/dev/null || echo "")
+	norm=$(qmi_auth_norm "$value")
+	case "$norm" in
+		pap) echo PAP ;;
+		chap) echo CHAP ;;
+		both) echo BOTH ;;
+		*) echo NONE ;;
+	esac
+}
+
 provision_modem_profile() {
 	local apn="$1"
 	local iptype="$2"
-	local qmi prof defnum cur_apn cur_pdp pdp want_ipt
-	local m_path ctx ctx_apn ctx_ipt
+	local qmi prof defnum pdp want_ipt
+	local cur_apn cur_pdp cur_auth cur_user cur_pass
+	local uci_allowedauth uci_username uci_password want_auth auth_token
+	local m_path cur_def cur_list pend_list ims_connected=0 changed=0 attach_set=0
+	local profile_ok attach_ok
 
-	[ -n "$apn" ] || return 1
+	local target_apn="$1" target_iptype="$2" uci_apn
+	[ -n "$target_apn" ] || return 1
+	# Keep the UCI spelling when it names the same APN (case-insensitive).
+	# If the target differs (e.g. during a SIM swap before provision_network)
+	# the requested target APN wins.
+	apn="$target_apn"
+	uci_apn=$(uci -q get network.modem.apn 2>/dev/null || echo "")
+	if [ -n "$uci_apn" ] && apn_ci_equal "$uci_apn" "$target_apn"; then
+		apn="$uci_apn"
+	fi
+	iptype="$target_iptype"
+	[ -n "$iptype" ] || iptype=$(uci -q get network.modem.iptype 2>/dev/null || echo ipv4v6)
 
 	qmi=$(ls /dev/wwan*qmi* 2>/dev/null | head -n 1)
 	[ -n "$qmi" ] || {
@@ -905,59 +1041,151 @@ provision_modem_profile() {
 		return 1
 	}
 
-	defnum=$(qmi_retry qmicli -p -d "$qmi" --wds-get-default-profile-number=3gpp 2>/dev/null |
-		awk -F"'" '/Default profile number/ {print $2; exit}')
-	[ -n "$defnum" ] || defnum=1
+	uci_allowedauth=$(uci -q get network.modem.allowedauth 2>/dev/null || echo "")
+	uci_username=$(uci -q get network.modem.username 2>/dev/null || echo "")
+	uci_password=$(uci -q get network.modem.password 2>/dev/null || echo "")
+	local uci_auth_value="$uci_allowedauth"
+	want_auth=$(qmi_auth_norm "$uci_auth_value")
+	if [ "$want_auth" = none ]; then
+		uci_auth_value=$(uci -q get network.modem.auth 2>/dev/null || echo "")
+		want_auth=$(qmi_auth_norm "$uci_auth_value")
+	fi
+	auth_token=$(qmi_auth_token "$uci_auth_value")
 
-	prof=$(qmi_retry qmicli -p -d "$qmi" --wds-get-profile-list=3gpp 2>/dev/null)
-	cur_apn=$(printf '%s\n' "$prof" |
-		awk -F"'" -v n="$defnum" '$0 ~ "\\[" n "\\] 3gpp" {f=1; next} f && /\[[0-9]+\] 3gpp/ {f=0} f && /APN:/ {print $2; exit}')
-	cur_pdp=$(printf '%s\n' "$prof" |
-		awk -F"'" -v n="$defnum" '$0 ~ "\\[" n "\\] 3gpp" {f=1; next} f && /\[[0-9]+\] 3gpp/ {f=0} f && /PDP type:/ {print $2; exit}')
+	defnum=$(qmi_default_profile_number "$qmi")
+	prof=$(qmi_retry qmicli -p -d "$qmi" --wds-get-profile-list=3gpp 2>/dev/null) || prof=""
+	cur_apn=$(qmi_profile_field "$prof" "$defnum" "APN")
+	cur_pdp=$(qmi_profile_field "$prof" "$defnum" "PDP type")
+	cur_auth=$(qmi_profile_field "$prof" "$defnum" "Auth")
+	cur_user=$(qmi_profile_field "$prof" "$defnum" "Username")
+	cur_pass=$(qmi_profile_field "$prof" "$defnum" "Password")
 	pdp=$(qmi_pdp_type "$iptype")
+	want_ipt=$(qmi_pdp_norm "$iptype")
 
-	if [ "$cur_apn" = "$apn" ] && [ "$(qmi_pdp_norm "$cur_pdp")" = "$(qmi_pdp_norm "$iptype")" ]; then
-		log "Modem profile $defnum matches APN '$apn' / PDP type '$(qmi_pdp_norm "$iptype")'."
+	if apn_ci_equal "$cur_apn" "$apn" &&
+	   [ "$(qmi_pdp_norm "$cur_pdp")" = "$want_ipt" ] &&
+	   [ "$(qmi_auth_norm "$cur_auth")" = "$want_auth" ] &&
+	   [ "$cur_user" = "$uci_username" ] && [ "$cur_pass" = "$uci_password" ]; then
+		log "Modem profile $defnum matches APN '$apn' / PDP type '$want_ipt' / auth '$want_auth'."
 	else
-		log "Modem profile $defnum has APN '${cur_apn:-<empty>}' / PDP type '${cur_pdp:-?}'; provisioning APN '$apn' / PDP type '$pdp'..."
-		if qmi_retry qmicli -p -d "$qmi" --wds-modify-profile="3gpp,${defnum},apn=${apn},pdp-type=${pdp}" 2>&1 |
+		log "Modem profile $defnum has APN '${cur_apn:-<empty>}' / PDP type '${cur_pdp:-?}' / auth '${cur_auth:-?}' / user '${cur_user:-<empty>}'; provisioning APN '$apn' / PDP type '$pdp' / auth '$auth_token'..."
+		# Always write all auth fields.  An empty username/password clears
+		# stale values such as the firmware's qdp_profile 'vodafone'
+		# credentials when UCI has no matching setting.
+		if qmi_retry qmicli -p -d "$qmi" \
+			--wds-modify-profile="3gpp,${defnum},apn=${apn},pdp-type=${pdp},auth=${auth_token},username=${uci_username},password=${uci_password}" 2>&1 |
 			grep -q "successfully modified"; then
 			log "Modem profile $defnum updated."
+			changed=1
 		else
 			log "WARNING: could not update modem profile $defnum; the bearer may fall back to the subscription's default APN."
 			return 1
 		fi
+		# Verify by re-reading the profile list, not by trusting qmicli output.
+		prof=$(qmi_retry qmicli -p -d "$qmi" --wds-get-profile-list=3gpp 2>/dev/null) || prof=""
+		cur_apn=$(qmi_profile_field "$prof" "$defnum" "APN")
+		cur_pdp=$(qmi_profile_field "$prof" "$defnum" "PDP type")
+		cur_auth=$(qmi_profile_field "$prof" "$defnum" "Auth")
+		cur_user=$(qmi_profile_field "$prof" "$defnum" "Username")
+		cur_pass=$(qmi_profile_field "$prof" "$defnum" "Password")
+		if ! { apn_ci_equal "$cur_apn" "$apn" &&
+		       [ "$(qmi_pdp_norm "$cur_pdp")" = "$want_ipt" ] &&
+		       [ "$(qmi_auth_norm "$cur_auth")" = "$want_auth" ] &&
+		       [ "$cur_user" = "$uci_username" ] && [ "$cur_pass" = "$uci_password" ]; }; then
+			log "WARNING: profile $defnum did not retain the requested APN/auth (APN='${cur_apn:-<empty>}' PDP='${cur_pdp:-?}' auth='${cur_auth:-?}' user='${cur_user:-<empty>}')."
+			return 1
+		fi
 	fi
 
-	# The profile alone does not change what the modem already attached with.
-	want_ipt=$(qmi_pdp_norm "$iptype")
-	ctx=$(qmi_attach_context "$qmi" 2>/dev/null) || ctx=""
-	ctx_apn=${ctx%%|*}
-	ctx_ipt=${ctx#*|}
-	[ "$ctx" = "" ] && ctx_ipt=""
+	cur_def=$(qmi_default_profile_number "$qmi")
+	# Always pin the default profile, even when the reported number matches:
+	# the firmware can answer with the in-use number while the stored default
+	# still points elsewhere.
+	log "Pinning 3GPP default profile to $defnum (reported $cur_def)..."
+	if qmi_retry qmicli -p -d "$qmi" --wds-set-default-profile-number="3gpp,${defnum}" 2>&1 |
+		grep -q "Default profile number updated"; then
+		[ "$cur_def" != "$defnum" ] && changed=1
+	else
+		log "WARNING: could not pin default profile $defnum."
+		return 1
+	fi
 
-	if [ "$ctx_apn" = "$apn" ] && [ "$(attach_pdp_norm "$ctx_ipt")" = "$want_ipt" ]; then
-		log "LTE attach context matches APN '$apn' / PDP type '$want_ipt'."
-		return 0
+	cur_list=$(qmi_lte_attach_list "$qmi" current)
+	if [ "$cur_list" != "$defnum" ]; then
+		log "Setting LTE attach PDN list to profile $defnum (was '${cur_list:-n/a}')..."
+		if qmi_retry qmicli -p -d "$qmi" --wds-set-lte-attach-pdn-list="${defnum}" 2>&1 |
+			grep -q "Attach PDN list update successfully requested"; then
+			attach_set=1
+			changed=1
+		else
+			log "WARNING: could not set LTE attach PDN list to $defnum."
+			return 1
+		fi
 	fi
 
 	m_path=$(mm_modem_path)
-	[ -n "$m_path" ] || {
-		log "WARNING: no ModemManager modem; cannot refresh the LTE attach context."
-		return 1
-	}
+	if qmi_has_connected_ims "$m_path"; then
+		ims_connected=1
+	fi
 
-	log "LTE attach context is APN '${ctx_apn:-<empty>}' / PDP type '${ctx_ipt:-?}'; refreshing it."
-	cycle_modem_radio "$m_path" "$qmi" || return 1
+	# Apply profile/attach changes with a radio cycle.  The attach PDN list
+	# only becomes active across a power cycle on this firmware.  Never do
+	# that automatically while an IMS bearer is connected: it would tear
+	# down VoLTE; cold boot has no IMS bearer and must apply it.
+	if [ "$changed" = 1 ] && [ "$ims_connected" = 0 ]; then
+		[ -n "$m_path" ] || {
+			log "WARNING: no ModemManager modem; cannot cycle the radio to apply profile/attach changes."
+			return 1
+		}
+		log "Refreshing LTE attach context with a radio cycle (profile/attach changed)..."
+		cycle_modem_radio "$m_path" "$qmi" || return 1
+	elif [ "$changed" = 1 ]; then
+		log "IMS bearer is connected; deferring radio cycle so VoLTE is not interrupted (WDS profile/attach written)."
+	fi
 
-	ctx=$(qmi_attach_context "$qmi" 2>/dev/null) || ctx=""
-	ctx_apn=${ctx%%|*}
-	ctx_ipt=${ctx#*|}
-	if [ "$ctx_apn" = "$apn" ] && [ "$(attach_pdp_norm "$ctx_ipt")" = "$want_ipt" ]; then
-		log "LTE attach context refreshed: APN '$apn' / PDP type '$want_ipt'."
+	prof=$(qmi_retry qmicli -p -d "$qmi" --wds-get-profile-list=3gpp 2>/dev/null) || prof=""
+	cur_apn=$(qmi_profile_field "$prof" "$defnum" "APN")
+	cur_pdp=$(qmi_profile_field "$prof" "$defnum" "PDP type")
+	cur_auth=$(qmi_profile_field "$prof" "$defnum" "Auth")
+	cur_user=$(qmi_profile_field "$prof" "$defnum" "Username")
+	cur_pass=$(qmi_profile_field "$prof" "$defnum" "Password")
+	profile_ok=0
+	apn_ci_equal "$cur_apn" "$apn" &&
+		[ "$(qmi_pdp_norm "$cur_pdp")" = "$want_ipt" ] &&
+		[ "$(qmi_auth_norm "$cur_auth")" = "$want_auth" ] &&
+		[ "$cur_user" = "$uci_username" ] && [ "$cur_pass" = "$uci_password" ] && profile_ok=1
+
+	cur_def=$(qmi_default_profile_number "$qmi")
+	cur_list=$(qmi_lte_attach_list "$qmi" current)
+	pend_list=$(qmi_lte_attach_list "$qmi" pending)
+	attach_ok=0
+	[ "$cur_list" = "$defnum" ] && attach_ok=1
+	if [ "$attach_ok" = 0 ] && [ "$ims_connected" = 1 ] && [ "$attach_set" = 1 ] && [ "$pend_list" = "$defnum" ]; then
+		attach_ok=1
+	fi
+
+	# A stale --wds-get-lte-attach-parameters is logged for diagnosis but is
+	# not used as the verification source; profile list, default profile
+	# number and LTE attach PDN list are authoritative.
+	if [ "$profile_ok" = 1 ] && [ "$cur_def" = "$defnum" ] && [ "$attach_ok" = 1 ]; then
+		log "LTE attach profile verified: profile $defnum APN '$apn' PDP '$want_ipt' default '$cur_def' attach list '${cur_list:-n/a}'."
 		return 0
 	fi
-	log "WARNING: LTE attach context is still '${ctx_apn:-?}' / '${ctx_ipt:-?}'; the bearer may be refused."
+
+	if [ "$ims_connected" = 0 ]; then
+		# Some firmware applies --wds-set-lte-attach-pdn-list only after a
+		# second power cycle.  Retry once before declaring failure.
+		log "LTE attach list not yet effective (current='${cur_list:-n/a}', pending='${pend_list:-n/a}'); retrying radio cycle."
+		[ -n "$m_path" ] && cycle_modem_radio "$m_path" "$qmi" || true
+		cur_def=$(qmi_default_profile_number "$qmi")
+		cur_list=$(qmi_lte_attach_list "$qmi" current)
+		if [ "$profile_ok" = 1 ] && [ "$cur_def" = "$defnum" ] && [ "$cur_list" = "$defnum" ]; then
+			log "LTE attach profile verified after retry: profile $defnum APN '$apn' default '$cur_def' attach list '$cur_list'."
+			return 0
+		fi
+	fi
+
+	log "WARNING: LTE attach profile verification failed: profile_ok=${profile_ok} default='${cur_def}' current='${cur_list:-n/a}' pending='${pend_list:-n/a}'; the bearer may be refused."
 	return 1
 }
 
@@ -1007,22 +1235,26 @@ check_and_flush_radio_cache() {
 
 	local need_flush=0
 	local preserve_ims=0
+	local eps_ok=1
 	# On an unchanged SIM, netifd can apply data settings without flushing IMS.
 	if [ "$(cat "$BOARD_NAME_FILE" 2>/dev/null)" = "jz0145,v33" ] &&
 		[ "$(uci -q get ufivoice.main.volte)" = "1" ] &&
 		[ -n "$current_imsi" ] && [ "$stored_imsi" = "$current_imsi" ] &&
-		[ "$cached_uci_apn" = "$target_apn" ]; then
+		apn_ci_equal "$cached_uci_apn" "$target_apn"; then
 		preserve_ims=1
 	fi
 
-	# 1. SIM identity check: Stored IMSI differs from current SIM
-	if [ -n "$current_imsi" ] && [ "$stored_imsi" != "$current_imsi" ]; then
+	# 1. SIM identity check: Stored IMSI differs from current SIM.  A dummy
+	#    all-9s IMSI is not a real SIM swap (the eUICC exposed a test IMSI);
+	#    do not churn the radio cache for it.
+	if [ -n "$current_imsi" ] && [ "$current_imsi" != 999999999999999 ] &&
+	   [ "$stored_imsi" != "$current_imsi" ]; then
 		log "SIM swap detected (stored IMSI='${stored_imsi:-none}', current IMSI='$current_imsi'). Radio cache flush required."
 		need_flush=1
 	fi
 
 	# 2. Network config APN check
-	if [ -n "$cached_uci_apn" ] && [ "$cached_uci_apn" != "$target_apn" ]; then
+	if [ -n "$cached_uci_apn" ] && ! apn_ci_equal "$cached_uci_apn" "$target_apn"; then
 		log "APN mismatch detected in network cache: cached='$cached_uci_apn', SIM requires='$target_apn'"
 		need_flush=1
 	fi
@@ -1039,13 +1271,33 @@ check_and_flush_radio_cache() {
 			need_flush=1
 		fi
 
-		# 4. Initial EPS Bearer APN check.  An EMPTY APN is a mismatch, not an
-		#    unknown: it is exactly the state in which the network refuses IPv4
-		#    (see provision_modem_profile).
-		local cached_eps_apn
+		# 4. Initial EPS Bearer APN check.  ModemManager's
+		#    modem.3gpp.eps.initial-bearer.settings.apn stays stale on firmware
+		#    that rejects mmcli --3gpp-set-initial-eps-bearer-settings with QMI
+		#    81 (it can still show the old qdp_profile etisalat.ae).  Verify the
+		#    ModemManager value only when it matches the APN we asked for, and
+		#    use the qmicli profile/default/attach state as the authority.
+		local cached_eps_apn qmi prof eps_prof eps_apn eps_def eps_attach
 		cached_eps_apn=$(echo "$modem_kv" | awk -F': ' '/modem.3gpp.eps.initial-bearer.settings.apn/ {print $2}' | tr -d " '\r\n")
-		if [ "$preserve_ims" = "0" ] && [ "$cached_eps_apn" != "--" ] && [ -n "$target_apn" ] && [ "$cached_eps_apn" != "$target_apn" ]; then
-			log "Initial EPS bearer APN mismatch: radio cache has '${cached_eps_apn:-<empty>}', SIM requires '$target_apn'"
+		qmi=$(ls /dev/wwan*qmi* 2>/dev/null | head -n 1)
+		eps_ok=1
+		if [ -n "$target_apn" ] && [ -n "$qmi" ] && command -v qmicli >/dev/null 2>&1; then
+			eps_def=$(qmi_default_profile_number "$qmi")
+			prof=$(qmi_retry qmicli -p -d "$qmi" --wds-get-profile-list=3gpp 2>/dev/null) || prof=""
+			eps_apn=$(qmi_profile_field "$prof" "$eps_def" "APN")
+			eps_attach=$(qmi_lte_attach_list "$qmi" current)
+			if ! apn_ci_equal "$eps_apn" "$target_apn" || [ "$eps_attach" != "$eps_def" ]; then
+				eps_ok=0
+			fi
+		else
+			# Without qmicli there is no trustworthy source for this check;
+			# never trust the stale MM initial-bearer APN field.
+			if [ -n "$cached_eps_apn" ] && [ "$cached_eps_apn" != "--" ] && ! apn_ci_equal "$cached_eps_apn" "$target_apn"; then
+				log "Ignoring stale ModemManager initial EPS APN '${cached_eps_apn}' (no qmicli verification available)."
+			fi
+		fi
+		if [ "$preserve_ims" = "0" ] && [ "$eps_ok" = "0" ]; then
+			log "Initial EPS bearer APN mismatch: WDS profile APN='${eps_apn:-${cached_eps_apn:-<empty>}}' default='${eps_def:-?}' attach='${eps_attach:-?}', SIM requires '$target_apn'"
 			need_flush=1
 		fi
 
@@ -1091,7 +1343,7 @@ check_and_flush_radio_cache() {
 					case "$b_apn" in
 						[iI][mM][sS]|[iI][mM][sS].*) b_apn="" ;;
 					esac
-					if [ -n "$b_apn" ] && [ "$b_apn" != "--" ] && [ "$b_apn" != "$target_apn" ]; then
+					if [ -n "$b_apn" ] && [ "$b_apn" != "--" ] && ! apn_ci_equal "$b_apn" "$target_apn"; then
 						log "Bearer APN mismatch in bearer $b_path: cached='$b_apn', SIM requires='$target_apn'"
 						need_flush=1
 						break
@@ -1302,6 +1554,8 @@ while true; do
 				cached_uci_apn=$(uci -q get network.modem.apn || echo "")
 
 				if [ "$OP_CODE" != "$LAST_OPERATOR_CODE" ] || [ "$IMSI" != "$LAST_IMSI" ] || [ "$stored_imsi" != "$IMSI" ] || [ "$INITIAL_BOOT_PROVISION" = "1" ]; then
+					# Log once per SIM/boot (never in the 10 s poll loop).
+					log_sim_identity "$IMSI"
 					lookup_carrier_profile "$OP_CODE" "$OP_NAME" "$IMSI"
 
 					is_jio=0

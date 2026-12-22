@@ -644,21 +644,43 @@ modemmanager_init_epsbearer() {
 	local device="$2"
 	local connectargs="$3"
 	local apn="$4"
+	local result rc
 
 	[ "$eps" = "none" ] && return 0
 
+	# A firmware that rejected this command with QMI 81 does so every time.
+	# Do not power-cycle the modem on every ifup just to fail the same way;
+	# the caller falls back to qmicli provisioning for qcom-soc.
+	if [ -f "/tmp/modemmanager-qmi81-${device}" ]; then
+		echo "Skipping mmcli initial EPS bearer settings on ${device}: QMI 81 already observed"
+		return 1
+	fi
+
 	echo "Setting '$eps' initial EPS bearer apn to '$apn'..."
 
-	mmcli --modem="${device}" \
+	result=$(mmcli --modem="${device}" \
 		--timeout 120 \
-		--3gpp-set-initial-eps-bearer-settings="${connectargs}" || {
-		echo "Warning: couldn't set initial EPS bearer settings on ${device}, continuing..."
-		return 0
-	}
+		--3gpp-set-initial-eps-bearer-settings="${connectargs}" 2>&1)
+	rc=$?
+	if [ "$rc" -ne 0 ]; then
+		case "$result" in
+			*"invalid-parameter-length"*|*"error (81)"*|*"QMI protocol error (81)"*)
+				echo "Warning: firmware rejected mmcli initial EPS bearer settings (QMI 81) on ${device}: ${result}"
+				: > "/tmp/modemmanager-qmi81-${device}" 2>/dev/null || true
+				;;
+			*)
+				echo "Warning: couldn't set initial EPS bearer settings on ${device}: ${result}"
+				;;
+		esac
+		# Never block/clear autostart here.  Returning 1 lets netifd retry
+		# while keeping the interface autostart=true.
+		return 1
+	fi
 
 	# Wait here so that the modem can set the init EPS bearer
 	# for registration
 	sleep 2
+	return 0
 }
 
 modemmanager_set_plmn() {
@@ -733,9 +755,349 @@ modemmanager_set_plmn() {
 		sleep "${wait}"
 	done
 
-	echo "3GPP operator registration failed after ${PLMN_MAX_ATTEMPTS} attempts -> blocking restart"
 	proto_notify_error "${interface}" MM_3GPP_OPERATOR_REGISTRATION_FAILED
+	if [ "$device" = qcom-soc ]; then
+		# qcom-soc must not have its autostart cleared by a registration
+		# timeout; report the error and let netifd retry the setup.
+		modemmanager_log_qmi_diag "$device" "$interface" "$(modemmanager_qmi_device)"
+		echo "3GPP operator registration failed after ${PLMN_MAX_ATTEMPTS} attempts -> returning error for netifd retry"
+		return 1
+	fi
+
+	echo "3GPP operator registration failed after ${PLMN_MAX_ATTEMPTS} attempts -> blocking restart"
 	proto_block_restart "${interface}"
+	return 1
+}
+
+# --- qcom-soc QMI profile provisioning --------------------------------------
+#
+# The UZ801/HM02 firmware rejects ModemManager's
+# --3gpp-set-initial-eps-bearer-settings with QMI error 81 and brings the
+# modem up with an empty profile 1 plus an LTE attach list pointing at the
+# stale qdp_profile (3, etisalat.ae/vodafone).  Write the default 3GPP profile,
+# pin it as default, point the LTE attach list at it, and only then let the
+# normal registration/connect flow run.
+
+modemmanager_qmi_device() {
+	ls /dev/wwan*qmi* 2>/dev/null | head -n 1
+}
+
+modemmanager_qmicli_retry() {
+	local i=0 out
+	while [ "$i" -lt 8 ]; do
+		out=$("$@" 2>&1)
+		case "$out" in
+			*"endpoint hangup"*|*"Transaction timed out"*|*"Resource temporarily unavailable"*)
+				i=$((i + 1))
+				sleep 2
+				;;
+			*)
+				printf '%s\n' "$out"
+				return 0
+				;;
+		esac
+	done
+	return 1
+}
+
+modemmanager_pdp_type() {
+	case "$1" in
+		ipv4|IP|IPV4) echo IP ;;
+		ipv6|IPV6) echo IPV6 ;;
+		*) echo IPV4V6 ;;
+	esac
+}
+
+modemmanager_pdp_norm() {
+	case "$1" in
+		ipv4|IP|IPV4) echo ipv4 ;;
+		ipv6|IPV6) echo ipv6 ;;
+		*) echo ipv4v6 ;;
+	esac
+}
+
+modemmanager_auth_norm() {
+	local auth="$1" lower has_pap=0 has_chap=0 a
+	lower=$(printf '%s' "$auth" | tr 'A-Z' 'a-z')
+	case "$lower" in
+		none|""|--|unknown) echo none; return 0 ;;
+		pap) echo pap; return 0 ;;
+		chap) echo chap; return 0 ;;
+		both|*pap*chap*|*chap*pap*) echo both; return 0 ;;
+	esac
+	for a in $lower; do
+		case "$a" in
+			pap) has_pap=1 ;;
+			chap) has_chap=1 ;;
+		esac
+	done
+	[ "$has_pap" = 1 ] && [ "$has_chap" = 1 ] && { echo both; return 0; }
+	[ "$has_pap" = 1 ] && { echo pap; return 0; }
+	[ "$has_chap" = 1 ] && { echo chap; return 0; }
+	echo none
+}
+
+modemmanager_auth_token() {
+	# allowedauth is a json list; join it and normalise to qmicli's
+	# NONE/PAP/CHAP/BOTH token.
+	local norm
+	norm=$(modemmanager_auth_norm "$*")
+	case "$norm" in
+		pap) echo PAP ;;
+		chap) echo CHAP ;;
+		both) echo BOTH ;;
+		*) echo NONE ;;
+	esac
+}
+
+modemmanager_profile_field() {
+	local list="$1" num="$2" key="$3"
+	printf '%s\n' "$list" | awk -F"'" -v n="$num" -v key="$key" '
+		$0 ~ ("\\[" n "\\] 3gpp") { f = 1; next }
+		f && /\[[0-9]+\] 3gpp/ { f = 0 }
+		f && $0 ~ ("^[[:space:]]*" key ":") { print $2; exit }'
+}
+
+modemmanager_default_profile_number() {
+	local qmi="$1" out num
+	out=$(modemmanager_qmicli_retry qmicli -p -d "$qmi" --wds-get-default-profile-number=3gpp 2>/dev/null) || out=""
+	num=$(printf '%s\n' "$out" | awk -F"'" '/Default profile number/ {print $2; exit}')
+	case "$num" in ''|*[!0-9]*) num=1 ;; esac
+	printf '%s\n' "$num"
+}
+
+modemmanager_attach_list() {
+	local qmi="$1" out want="${2:-current}" key="Current list"
+	[ "$want" = pending ] && key="Pending list"
+	out=$(modemmanager_qmicli_retry qmicli -p -d "$qmi" --wds-get-lte-attach-pdn-list 2>/dev/null) || out=""
+	printf '%s\n' "$out" | awk -F"'" -v k="$key" '
+		$0 ~ ("^[[:space:]]*" k ":") { print $2; exit }'
+}
+
+modemmanager_log_qmi_diag() {
+	local device="$1" interface="$2" qmi="$3" cmd label out
+	qmi=${qmi:-$(modemmanager_qmi_device)}
+
+	echo "QMI diagnostics for ${interface} (${device}):"
+	logger -t modemmanager-proto "QMI diagnostics for ${interface} (${device})" 2>/dev/null || true
+	for cmd in \
+		"--wds-get-profile-list=3gpp" \
+		"--wds-get-default-profile-number=3gpp" \
+		"--wds-get-lte-attach-pdn-list" \
+		"--wds-get-lte-attach-parameters" \
+		"--nas-get-serving-system" \
+		"--nas-get-system-info"; do
+		label=${cmd#--}
+		if [ -n "$qmi" ] && command -v qmicli >/dev/null 2>&1; then
+			if command -v timeout >/dev/null 2>&1; then
+				out=$(timeout 10 qmicli -p -d "$qmi" "$cmd" 2>&1) || true
+			else
+				out=$(qmicli -p -d "$qmi" "$cmd" 2>&1) || true
+			fi
+		elif [ -z "$qmi" ]; then
+			out="no QMI device"
+		else
+			out="qmicli not available"
+		fi
+		echo "  ${label}: ${out}"
+		logger -t modemmanager-proto "${label}: ${out}" 2>/dev/null || true
+	done
+}
+
+modemmanager_log_sim_identity() {
+	local device="$1" interface="$2" modemstatus="$3"
+	local imsi qmi raw normalized is_dummy=0
+
+	imsi=$(modemmanager_get_field "$modemstatus" "sim.properties.imsi")
+	[ -n "$imsi" ] || imsi=$(modemmanager_get_field "$modemstatus" "modem.3gpp.imsi")
+	qmi=$(modemmanager_qmi_device)
+	raw=""
+	if [ -n "$qmi" ] && command -v qmicli >/dev/null 2>&1; then
+		if command -v timeout >/dev/null 2>&1; then
+			raw=$(timeout 8 qmicli -p -d "$qmi" --uim-read-transparent=0x3F00,0x7FFF,0x6F07 2>/dev/null) || raw=""
+		else
+			raw=$(qmicli -p -d "$qmi" --uim-read-transparent=0x3F00,0x7FFF,0x6F07 2>/dev/null) || raw=""
+		fi
+	fi
+	normalized=$(printf '%s\n' "$raw" | awk '
+		/^[[:space:]]*Read result:/ { f = 1; next }
+		f && /^[[:space:]]*[0-9A-Fa-f][0-9A-Fa-f]/ {
+			gsub(/[^0-9A-Fa-f]/, "");
+			printf "%s", toupper($0)
+		}' 2>/dev/null)
+	case "$imsi" in 999999999999999) is_dummy=1 ;; esac
+	case "$normalized" in 089999999999999999*) is_dummy=1 ;; esac
+
+	if [ "$is_dummy" = 1 ]; then
+		echo "WARNING: dummy IMSI detected on ${interface}: imsi='${imsi:-unknown}' EF_IMSI='${normalized:-unreadable}'"
+		logger -t modemmanager-proto "WARNING: dummy IMSI detected on ${interface}: imsi='${imsi:-unknown}' EF_IMSI='${normalized:-unreadable}'" 2>/dev/null || true
+	else
+		echo "SIM identity on ${interface}: imsi='${imsi:-unknown}' EF_IMSI='${normalized:-unreadable}'"
+		logger -t modemmanager-proto "SIM identity on ${interface}: imsi='${imsi:-unknown}' EF_IMSI='${normalized:-unreadable}'" 2>/dev/null || true
+	fi
+}
+
+modemmanager_cycle_qcom_radio() {
+	local device="$1" qmi="$2" i=0
+
+	mmcli --modem="${device}" --timeout 30 --set-power-state-low >/dev/null 2>&1 || {
+		echo "Warning: could not power modem ${device} down for profile refresh"
+		return 1
+	}
+	sleep 2
+	mmcli --modem="${device}" --timeout 30 --set-power-state-on >/dev/null 2>&1 || true
+	sleep 2
+	mmcli --modem="${device}" --timeout 60 --enable >/dev/null 2>&1 || true
+	while [ "$i" -lt 10 ]; do
+		qmicli -p -d "$qmi" --wds-get-lte-attach-pdn-list >/dev/null 2>&1 && return 0
+		i=$((i + 1))
+		sleep 1
+	done
+	echo "Warning: modem ${device} did not answer QMI after the radio cycle"
+	return 1
+}
+
+modemmanager_provision_qcom_profile() {
+	local device="$1" interface="$2"
+	local apn="$3" iptype="$4" allowedauth="$5" username="$6" password="$7"
+	local qmi def pdp want_ipt want_auth token
+	local prof cur_apn cur_pdp cur_auth cur_user cur_pass
+	local changed=0 attach_set=0 needs_cycle=0 cur_def
+	local cur_list pend_list ims_connected=0 profile_ok attach_ok
+	local result
+
+	[ -n "$apn" ] || {
+		proto_notify_error "${interface}" MM_INIT_EPS_BEARER_SET_FAILED
+		return 1
+	}
+	qmi=$(modemmanager_qmi_device)
+	if [ -z "$qmi" ] || ! command -v qmicli >/dev/null 2>&1; then
+		echo "Warning: no QMI device/qmicli for ${interface}; cannot provision qcom-soc profile"
+		modemmanager_log_qmi_diag "$device" "$interface" "$qmi"
+		proto_notify_error "${interface}" MM_INIT_EPS_BEARER_SET_FAILED
+		return 1
+	fi
+
+	def=$(modemmanager_default_profile_number "$qmi")
+	pdp=$(modemmanager_pdp_type "$iptype")
+	want_ipt=$(modemmanager_pdp_norm "$iptype")
+	want_auth=$(modemmanager_auth_norm "$allowedauth")
+	token=$(modemmanager_auth_token "$allowedauth")
+
+	prof=$(modemmanager_qmicli_retry qmicli -p -d "$qmi" --wds-get-profile-list=3gpp 2>/dev/null) || prof=""
+	cur_apn=$(modemmanager_profile_field "$prof" "$def" "APN")
+	cur_pdp=$(modemmanager_profile_field "$prof" "$def" "PDP type")
+	cur_auth=$(modemmanager_profile_field "$prof" "$def" "Auth")
+	cur_user=$(modemmanager_profile_field "$prof" "$def" "Username")
+	cur_pass=$(modemmanager_profile_field "$prof" "$def" "Password")
+
+	if [ "$(printf '%s' "$cur_apn" | tr 'A-Z' 'a-z')" != "$(printf '%s' "$apn" | tr 'A-Z' 'a-z')" ] ||
+	   [ "$(modemmanager_pdp_norm "$cur_pdp")" != "$want_ipt" ] ||
+	   [ "$(modemmanager_auth_norm "$cur_auth")" != "$want_auth" ] ||
+	   [ "$cur_user" != "$username" ] || [ "$cur_pass" != "$password" ]; then
+		echo "Provisioning qcom-soc profile ${def}: APN '${cur_apn:-<empty>}' -> '${apn}', PDP '${cur_pdp:-?}' -> '${pdp}', auth '${cur_auth:-?}' -> '${token}', user '${cur_user:-<empty>}' -> '${username}'"
+		result=$(modemmanager_qmicli_retry qmicli -p -d "$qmi" \
+			--wds-modify-profile="3gpp,${def},apn=${apn},pdp-type=${pdp},auth=${token},username=${username},password=${password}" 2>&1) || result=""
+		case "$result" in
+			*"successfully modified"*) changed=1 ;;
+			*)
+				echo "Warning: could not update qcom-soc profile ${def}: ${result}"
+				modemmanager_log_qmi_diag "$device" "$interface" "$qmi"
+				proto_notify_error "${interface}" MM_INIT_EPS_BEARER_SET_FAILED
+				return 1
+				;;
+		esac
+	fi
+
+	cur_def=$(modemmanager_default_profile_number "$qmi")
+	# Pin the default profile unconditionally: the firmware can report the
+	# right number even while the stored default still points elsewhere.
+	result=$(modemmanager_qmicli_retry qmicli -p -d "$qmi" \
+		--wds-set-default-profile-number="3gpp,${def}" 2>&1) || result=""
+	case "$result" in
+		*"updated"*|*"success"*)
+			[ "$cur_def" != "$def" ] && changed=1
+			;;
+		*)
+			echo "Warning: could not pin default profile ${def}: ${result}"
+			modemmanager_log_qmi_diag "$device" "$interface" "$qmi"
+			proto_notify_error "${interface}" MM_INIT_EPS_BEARER_SET_FAILED
+			return 1
+			;;
+	esac
+
+	cur_list=$(modemmanager_attach_list "$qmi" current)
+	if [ "$cur_list" != "$def" ]; then
+		needs_cycle=1
+		result=$(modemmanager_qmicli_retry qmicli -p -d "$qmi" \
+			--wds-set-lte-attach-pdn-list="${def}" 2>&1) || result=""
+		case "$result" in
+			*"success"*) attach_set=1 ;;
+			*)
+				echo "Warning: could not set LTE attach PDN list to ${def}: ${result}"
+				modemmanager_log_qmi_diag "$device" "$interface" "$qmi"
+				proto_notify_error "${interface}" MM_INIT_EPS_BEARER_SET_FAILED
+				return 1
+				;;
+		esac
+	fi
+	[ "$changed" = 1 ] && needs_cycle=1
+
+	# Never cycle the radio on top of a live IMS bearer: that is what the
+	# VoLTE handoff depends on.  Cold boot has no connected IMS, so the
+	# profile/attach change is applied there.
+	modemmanager_has_connected_ims "$(mmcli --modem="${device}" --output-keyvalue 2>/dev/null)" && ims_connected=1
+	if [ "$needs_cycle" = 1 ] && [ "$ims_connected" = 0 ]; then
+		modemmanager_cycle_qcom_radio "$device" "$qmi" || true
+	elif [ "$needs_cycle" = 1 ]; then
+		echo "IMS is connected; deferring qcom-soc radio cycle while keeping WDS profile/attach writes"
+	fi
+
+	# Verify profile, default number and attach list.  --wds-get-lte-attach-parameters
+	# is deliberately not the authority here: this firmware keeps it stale.
+	prof=$(modemmanager_qmicli_retry qmicli -p -d "$qmi" --wds-get-profile-list=3gpp 2>/dev/null) || prof=""
+	cur_apn=$(modemmanager_profile_field "$prof" "$def" "APN")
+	cur_pdp=$(modemmanager_profile_field "$prof" "$def" "PDP type")
+	cur_auth=$(modemmanager_profile_field "$prof" "$def" "Auth")
+	cur_user=$(modemmanager_profile_field "$prof" "$def" "Username")
+	cur_pass=$(modemmanager_profile_field "$prof" "$def" "Password")
+	profile_ok=0
+	[ "$(printf '%s' "$cur_apn" | tr 'A-Z' 'a-z')" = "$(printf '%s' "$apn" | tr 'A-Z' 'a-z')" ] &&
+	[ "$(modemmanager_pdp_norm "$cur_pdp")" = "$want_ipt" ] &&
+	[ "$(modemmanager_auth_norm "$cur_auth")" = "$want_auth" ] &&
+	[ "$cur_user" = "$username" ] && [ "$cur_pass" = "$password" ] && profile_ok=1
+
+	cur_def=$(modemmanager_default_profile_number "$qmi")
+	cur_list=$(modemmanager_attach_list "$qmi" current)
+	pend_list=$(modemmanager_attach_list "$qmi" pending)
+	attach_ok=0
+	[ "$cur_list" = "$def" ] && attach_ok=1
+	if [ "$attach_ok" = 0 ] && [ "$ims_connected" = 1 ] && [ "$attach_set" = 1 ] && [ "$pend_list" = "$def" ]; then
+		attach_ok=1
+	fi
+
+	if [ "$profile_ok" = 1 ] && [ "$cur_def" = "$def" ] && [ "$attach_ok" = 1 ]; then
+		echo "qcom-soc profile verified: profile ${def} APN '${apn}' PDP '${want_ipt}' auth '${want_auth}' default ${cur_def} attach '${cur_list:-?}'"
+		return 0
+	fi
+
+	# One more radio cycle/verification when the attach list has not taken
+	# effect yet (this firmware applies it only across a power cycle).
+	if [ "$ims_connected" = 0 ]; then
+		echo "qcom-soc provisioning not yet effective (profile_ok=${profile_ok} default='${cur_def}' attach='${cur_list:-?}' pending='${pend_list:-?}'); retrying runtime apply"
+		modemmanager_qmicli_retry qmicli -p -d "$qmi" --wds-set-lte-attach-pdn-list="${def}" >/dev/null 2>&1 || true
+		modemmanager_cycle_qcom_radio "$device" "$qmi" || true
+		cur_def=$(modemmanager_default_profile_number "$qmi")
+		cur_list=$(modemmanager_attach_list "$qmi" current)
+		if [ "$profile_ok" = 1 ] && [ "$cur_def" = "$def" ] && [ "$cur_list" = "$def" ]; then
+			echo "qcom-soc profile verified after retry: profile ${def} APN '${apn}' default ${cur_def} attach '${cur_list}'"
+			return 0
+		fi
+	fi
+
+	echo "Warning: qcom-soc provisioning verification failed: profile_ok=${profile_ok} default='${cur_def}' attach='${cur_list:-?}' pending='${pend_list:-?}'"
+	modemmanager_log_qmi_diag "$device" "$interface" "$qmi"
+	proto_notify_error "${interface}" MM_INIT_EPS_BEARER_SET_FAILED
 	return 1
 }
 
@@ -754,7 +1116,7 @@ proto_modemmanager_setup() {
 
 	local init_epsbearer
 	local init_iptype init_allowedauth
-	local init_password init_user init_apn
+	local init_password init_user init_username init_apn
 
 	local address prefix gateway mtu dns1 dns2
 
@@ -764,7 +1126,7 @@ proto_modemmanager_setup() {
 
 	json_get_vars init_epsbearer
 	json_get_vars init_iptype init_allowedauth
-	json_get_vars init_password init_user init_apn
+	json_get_vars init_password init_user init_username init_apn
 
 	# validate sysfs path given in config
 	[ -n "${device}" ] || {
@@ -797,15 +1159,44 @@ proto_modemmanager_setup() {
 		echo "Warning: couldn't enable modem on ${device}, continuing..."
 	}
 
-	# Rewriting the default EPS profile cycles the radio and can interrupt
-	# the IMS handoff before ModemManager has a connected IMS bearer.
-	if [ "$device" = qcom-soc ] && [ "$init_epsbearer" = default ] &&
-	   [ "$(uci -q get ufivoice.main.volte)" = 1 ]; then
-		echo "Keeping modem default initial EPS bearer settings for VoLTE"
-	elif [ "$device" = qcom-soc ] && modemmanager_has_connected_ims "${modemstatus}"; then
-		echo "Keeping initial EPS bearer settings while IMS is connected"
+	# Initial EPS / WDS profile provisioning.
+	#
+	# qcom-soc firmware (UZ801/HM02) rejects
+	# mmcli --3gpp-set-initial-eps-bearer-settings with QMI 81.  Its WDS
+	# profile, default profile number and LTE attach PDN list are therefore
+	# prepared with qmicli on every setup.  Only the radio power cycle used
+	# to apply them is skipped while IMS is connected; the WDS writes still
+	# happen so a later cold boot or IMS reconnect finds a correct profile.
+	if [ "$device" = qcom-soc ]; then
+		local qcom_apn="$apn" qcom_iptype="$iptype"
+		local qcom_allowedauth="$allowedauth"
+		local qcom_username="$username" qcom_password="$password"
+		local qcom_eps="$init_epsbearer"
+
+		case "$qcom_eps" in
+			custom)
+				[ -n "$init_apn" ] && qcom_apn="$init_apn"
+				[ -n "$init_iptype" ] && qcom_iptype="$init_iptype"
+				[ -n "$init_allowedauth" ] && qcom_allowedauth="$init_allowedauth"
+				qcom_username="${init_user:-$init_username}"
+				qcom_password="$init_password"
+				;;
+		esac
+
+		modemstatus=$(mmcli --modem="${device}" --output-keyvalue 2>/dev/null) || modemstatus=""
+		modemmanager_log_sim_identity "$device" "$interface" "$modemstatus"
+
+		if [ "$qcom_eps" = default ] && [ "$(uci -q get ufivoice.main.volte)" = 1 ]; then
+			echo "VoLTE active: keeping mmcli initial EPS step skipped; WDS profile/attach preparation still runs"
+		elif modemmanager_has_connected_ims "${modemstatus}"; then
+			echo "IMS connected: keeping initial EPS change conditional; WDS profile/attach preparation still runs"
+		fi
+
+		modemmanager_provision_qcom_profile "$device" "$interface" \
+			"$qcom_apn" "$qcom_iptype" "$qcom_allowedauth" \
+			"$qcom_username" "$qcom_password" || return 1
 	elif [ -z "${init_epsbearer}" ]; then
-		modemmanager_init_epsbearer "none" "$device" "" "$apn"
+		modemmanager_init_epsbearer "none" "$device" "" "$apn" || return 1
 	else
 		case "$init_epsbearer" in
 			"default")
@@ -820,7 +1211,7 @@ proto_modemmanager_setup() {
 				append_param "${username:+user=${username}}"
 				append_param "${password:+password=${password}}"
 				modemmanager_init_epsbearer "default" \
-					"$device" "${connectargs}" "$apn"
+					"$device" "${connectargs}" "$apn" || return 1
 				;;
 			"custom")
 				cliauth=""
@@ -831,14 +1222,13 @@ proto_modemmanager_setup() {
 				append_param "apn=${init_apn}"
 				append_param "${init_iptype:+ip-type=${init_iptype}}"
 				append_param "${cliauth:+allowed-auth=${cliauth}}"
+				init_username="${init_username:-$init_user}"
 				append_param "${init_username:+user=${init_username}}"
 				append_param "${init_password:+password=${init_password}}"
 				modemmanager_init_epsbearer "custom" \
-					"$device" "${connectargs}" "$init_apn"
+					"$device" "${connectargs}" "$init_apn" || return 1
 				;;
 		esac
-		# check error for init_epsbearer function call
-		[ "$?" -ne "0" ] && return 1
 	fi
 
 	if [ -z "${allowedmode}" ]; then
@@ -967,6 +1357,7 @@ proto_modemmanager_setup() {
 	fi
 	if [ "$?" -ne 0 ]; then
 		if [ "$device" = qcom-soc ]; then
+			modemmanager_log_qmi_diag "$device" "$interface" "$(modemmanager_qmi_device)"
 			modemmanager_disconnect_owned_bearer "$device" "$interface" "$statefile" ||
 				proto_notify_error "$interface" DISCONNECT_FAILED
 		fi
